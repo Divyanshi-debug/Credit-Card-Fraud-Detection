@@ -874,10 +874,33 @@ elif active == 5:
             n_estimators = st.slider("N Estimators", 50, 500, 100, step=50)
             lr_boost = st.slider("Learning Rate", 0.01, 0.5, 0.1, step=0.01)
     
-    # ✅ Prepare X and y — ensure target is never in X
+    # ✅ Prepare X and y — ensure target is NEVER in X (triple-check)
+    # Filter 1: Exclude exact target column name
     safe_features = [f for f in selected_features if f != target_col]
+    
+    # Filter 2: Remove if by any chance target snuck back in (case-insensitive check)
+    safe_features = [f for f in safe_features if f.lower() != target_col.lower() and f.strip() != target_col.strip()]
+    
+    # Safety validation: Ensure target column actually exists and is not in safe_features
+    if target_col not in df.columns:
+        st.error(f"❌ ERROR: Target column '{target_col}' not found in dataset!")
+        st.stop()
+    
+    if target_col in safe_features:
+        st.error(f"❌ CRITICAL: Target column '{target_col}' is in features! This causes 100% accuracy (data leakage).")
+        safe_features = [f for f in safe_features if f != target_col]  # Emergency removal
+        st.stop()
+    
     X_all = df[safe_features].copy()
     y_raw = df[target_col]
+    
+    # 🔍 DEBUG: Show user exactly what's being trained
+    with st.expander("🔍 DEBUG: Features & Target Info", expanded=False):
+        st.write(f"**Target Column:** `{target_col}`")
+        st.write(f"**Features in X:** {safe_features}")
+        st.write(f"**X shape:** {X_all.shape}, **y shape:** {y_raw.shape}")
+        if target_col in X_all.columns:
+            st.error("⚠️ WARNING: Target is still in X_all!")
     
     if problem_type == "Classification":
         le = LabelEncoder()
@@ -952,8 +975,27 @@ elif active == 5:
             stratify=y if problem_type == "Classification" else None  # ✅ Stratify preserves class ratio
         )
         
+        # 🔍 VALIDATION: Check for data leakage right after split
+        if X_train_raw.shape[0] == 0 or X_test_raw.shape[0] == 0:
+            st.error("❌ ERROR: Train or test set is empty!")
+            st.stop()
+        
+        if problem_type == "Classification":
+            # Check class distribution is sane
+            train_unique, train_counts = np.unique(y_train, return_counts=True)
+            test_unique, test_counts = np.unique(y_test, return_counts=True)
+            
+            if set(train_unique) != set(test_unique):
+                st.error(f"❌ ERROR: Train and test have different classes! Train: {train_unique}, Test: {test_unique}")
+                st.stop()
+        
         X_train_df = pd.DataFrame(X_train_raw, columns=safe_features)
         X_test_df  = pd.DataFrame(X_test_raw,  columns=safe_features)
+        
+        # Verify target column is NOT in X_train or X_test
+        if target_col in X_train_df.columns or target_col in X_test_df.columns:
+            st.error(f"❌ CRITICAL BUG: Target '{target_col}' is in training features!")
+            st.stop()
         
         prog.progress(15, text="⏳ Step 2/6: Fitting imputer on X_train only...")
         
@@ -1022,6 +1064,12 @@ elif active == 5:
         train_pred = model.predict(X_train)
         test_pred  = model.predict(X_test)
         
+        # 🔍 Validation: Check prediction shapes and values
+        assert train_pred.shape[0] == X_train.shape[0], f"Train pred shape mismatch: {train_pred.shape} vs {X_train.shape}"
+        assert test_pred.shape[0] == X_test.shape[0], f"Test pred shape mismatch: {test_pred.shape} vs {X_test.shape}"
+        assert train_pred.shape == y_train.shape, f"Train pred shape {train_pred.shape} doesn't match y_train {y_train.shape}"
+        assert test_pred.shape == y_test.shape, f"Test pred shape {test_pred.shape} doesn't match y_test {y_test.shape}"
+        
         prog.progress(100, text="✅ Training complete — no data leakage!")
         
         # Store everything
@@ -1087,6 +1135,27 @@ elif active == 6:
             prec   = precision_score(y_test, test_pred, average='weighted', zero_division=0)
             rec    = recall_score(y_test,    test_pred, average='weighted', zero_division=0)
             f1     = f1_score(y_test,        test_pred, average='weighted', zero_division=0)
+            
+            # 🔍 DEBUG: Detailed prediction analysis
+            with st.expander("🔍 DEBUG: Predictions & Confusion Matrix", expanded=True):
+                st.write(f"**y_test unique values:** {np.unique(y_test)}")
+                st.write(f"**test_pred unique values:** {np.unique(test_pred)}")
+                st.write(f"**y_test shape:** {y_test.shape}, **test_pred shape:** {test_pred.shape}")
+                st.write(f"**Predictions match actuals:** {np.sum(y_test == test_pred)} / {len(y_test)}")
+                st.write(f"**Raw accuracy (manual):** {np.sum(y_test == test_pred) / len(y_test):.4f}")
+                
+                # Show actual confusion matrix
+                from sklearn.metrics import confusion_matrix as _confm
+                cm = _confm(y_test, test_pred)
+                st.write(f"**Confusion Matrix (y_true vs y_pred):**")
+                st.dataframe(pd.DataFrame(cm, index=[f"True {c}" for c in np.unique(y_test)],
+                                         columns=[f"Pred {c}" for c in np.unique(test_pred)]))
+                
+                # Class distribution
+                unique_test, counts_test = np.unique(y_test, return_counts=True)
+                st.write("**Test set class distribution:**")
+                for cls, cnt in zip(unique_test, counts_test):
+                    st.write(f"  Class {cls}: {cnt} samples ({cnt/len(y_test)*100:.1f}%)")
             
             # ✅ For imbalanced fraud: show minority class recall separately
             if len(np.unique(y)) == 2:
